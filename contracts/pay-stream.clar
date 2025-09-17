@@ -250,3 +250,186 @@
     (err ERR-NOT-FOUND)
   )
 )
+
+;; PUBLIC FUNCTIONS
+
+;; Create a new payment link with specified recipient, amount, and expiration
+(define-public (create-payment-link
+    (recipient principal)
+    (amount uint)
+    (expires-in uint)
+    (memo (optional (string-ascii 256)))
+  )
+  (let (
+    (new-id (+ (var-get last-id) u1))
+    (expiration-height (+ stacks-block-height expires-in))
+  )
+  (begin
+    ;; Comprehensive input validation
+    (asserts! (>= amount MIN-PAYMENT-AMOUNT) (err ERR-INVALID-AMOUNT))
+    (asserts! (<= expires-in MAX-EXPIRATION-BLOCKS) (err ERR-MAX-EXPIRATION-EXCEEDED))
+    (asserts! (> expires-in u0) (err ERR-INVALID-AMOUNT))
+    (asserts! (validate-memo memo) (err ERR-EMPTY-MEMO))
+    (asserts! (validate-recipient recipient) (err ERR-INVALID-RECIPIENT))
+    
+    ;; Check for potential overflow in expiration calculation
+    (asserts! (< expires-in (- u340282366920938463463374607431768211455 stacks-block-height))
+      (err ERR-MAX-EXPIRATION-EXCEEDED)
+    )
+    
+    ;; Update counter and statistics
+    (var-set last-id new-id)
+    (var-set total-links-created (+ (var-get total-links-created) u1))
+    
+    ;; Create payment link with comprehensive metadata
+    (map-set payment-links { id: new-id } {
+      creator: tx-sender,
+      recipient: recipient,
+      amount: amount,
+      created-at: stacks-block-height,
+      expires-at: expiration-height,
+      memo: memo,
+      state: STATE-PENDING,
+      payment-tx: none,
+      fulfiller: none
+    })
+    
+    ;; Update indexing for efficient queries
+    (add-id-to-creator-list tx-sender new-id)
+    (add-id-to-recipient-list recipient new-id)
+    
+    ;; Emit creation event for external monitoring
+    (print {
+      event: "payment-link-created",
+      id: new-id,
+      creator: tx-sender,
+      recipient: recipient,
+      amount: amount,
+      expires-at: expiration-height,
+      memo: memo
+    })
+    
+    (ok new-id)
+  ))
+)
+
+;; Fulfill a payment link by transferring sBTC to the recipient
+(define-public (fulfill-payment-link (id uint))
+  (let (
+    (link (unwrap! (map-get? payment-links { id: id }) (err ERR-NOT-FOUND)))
+  )
+  (begin
+    ;; Input and state validation
+    (asserts! (validate-link-id id) (err ERR-NOT-FOUND))
+    (asserts! (is-eq (get state link) STATE-PENDING) (err ERR-NOT-PENDING))
+    (asserts! (< stacks-block-height (get expires-at link)) (err ERR-EXPIRED))
+    (asserts! (not (is-eq tx-sender (get recipient link))) (err ERR-SELF-PAYMENT))
+    
+    ;; Execute sBTC transfer from fulfiller to recipient
+    (try! (contract-call? SBTC-CONTRACT transfer 
+      (get amount link) 
+      tx-sender
+      (get recipient link) 
+      none
+    ))
+    
+    ;; Update payment link state with fulfillment details
+    (map-set payment-links { id: id }
+      (merge link {
+        state: STATE-PAID,
+        fulfiller: (some tx-sender),
+        payment-tx: none ;; Could be enhanced with actual tx-hash in future
+      })
+    )
+    
+    ;; Update protocol statistics and indices
+    (var-set total-links-fulfilled (+ (var-get total-links-fulfilled) u1))
+    (var-set total-volume (+ (var-get total-volume) (get amount link)))
+    (add-id-to-fulfiller-list tx-sender id)
+    
+    ;; Emit payment completion event
+    (print {
+      event: "payment-link-fulfilled",
+      id: id,
+      fulfiller: tx-sender,
+      recipient: (get recipient link),
+      creator: (get creator link),
+      amount: (get amount link),
+      memo: (get memo link)
+    })
+    
+    (ok id)
+  ))
+)
+
+;; Cancel a pending payment link (creator only)
+(define-public (cancel-payment-link (id uint))
+  (let (
+    (link (unwrap! (map-get? payment-links { id: id }) (err ERR-NOT-FOUND)))
+  )
+  (begin
+    ;; Input and authorization validation
+    (asserts! (validate-link-id id) (err ERR-NOT-FOUND))
+    (asserts! (is-eq tx-sender (get creator link)) (err ERR-UNAUTHORIZED))
+    (asserts! (is-eq (get state link) STATE-PENDING) (err ERR-NOT-PENDING))
+    
+    ;; Update state to canceled
+    (map-set payment-links { id: id }
+      (merge link { state: STATE-CANCELED })
+    )
+    
+    ;; Emit cancellation event for tracking
+    (print {
+      event: "payment-link-canceled",
+      id: id,
+      creator: tx-sender,
+      recipient: (get recipient link)
+    })
+    
+    (ok id)
+  ))
+)
+
+;; Mark an expired payment link as expired (callable by anyone for cleanup)
+(define-public (mark-expired (id uint))
+  (let (
+    (link (unwrap! (map-get? payment-links { id: id }) (err ERR-NOT-FOUND)))
+  )
+  (begin
+    ;; Input and state validation
+    (asserts! (validate-link-id id) (err ERR-NOT-FOUND))
+    (asserts! (is-eq (get state link) STATE-PENDING) (err ERR-NOT-PENDING))
+    (asserts! (is-expired (get expires-at link)) (err ERR-EXPIRED))
+    
+    ;; Update state to expired
+    (map-set payment-links { id: id } 
+      (merge link { state: STATE-EXPIRED })
+    )
+    
+    ;; Emit expiration event for cleanup tracking
+    (print {
+      event: "payment-link-expired",
+      id: id,
+      creator: (get creator link),
+      recipient: (get recipient link)
+    })
+    
+    (ok id)
+  ))
+)
+
+;; Batch retrieval function for multiple payment links (UI optimization)
+(define-public (get-multiple-links (ids (list 20 uint)))
+  (begin
+    (asserts! (<= (len ids) MAX-BATCH-SIZE) (err ERR-INVALID-AMOUNT))
+    (ok (map get-link-or-none ids))
+  )
+)
+
+;; Get multiple payment links with smaller batch size (simple batch operation)
+(define-public (get-links-batch (ids (list 10 uint)))
+  (begin
+    (asserts! (<= (len ids) u10) (err ERR-INVALID-AMOUNT))
+    (ok (map get-link-or-none ids))
+  )
+)
